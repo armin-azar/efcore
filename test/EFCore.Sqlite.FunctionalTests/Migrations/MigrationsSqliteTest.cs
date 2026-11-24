@@ -2463,6 +2463,214 @@ CREATE UNIQUE INDEX "IX_Person_Ssn" ON "Person" ("Ssn");
     }
 
     [Fact]
+    public virtual async Task Rebuild_dependent_table_with_foreign_key_to_new_principal_key_on_rebuilt_table()
+    {
+        await Test(
+            builder =>
+            {
+                builder.Entity(
+                    "Parents", e =>
+                    {
+                        e.Property<int>("Id").ValueGeneratedNever();
+                        e.Property<int>("ScopeId");
+                    });
+                builder.Entity(
+                    "Children", e =>
+                    {
+                        e.Property<int>("Id").ValueGeneratedNever();
+                        e.Property<int>("ScopeId");
+                        e.Property<int>("ParentId");
+                    });
+            },
+            builder => builder.Entity("Children").HasOne("Parents").WithMany().HasForeignKey("ParentId")
+                .OnDelete(DeleteBehavior.Restrict),
+            builder =>
+            {
+                builder.Entity("Parents").HasAlternateKey("ScopeId", "Id");
+                builder.Entity("Children").HasOne("Parents").WithMany().HasForeignKey("ScopeId", "ParentId")
+                    .HasPrincipalKey("ScopeId", "Id").OnDelete(DeleteBehavior.Restrict);
+            },
+            model =>
+            {
+                var children = Assert.Single(model.Tables, t => t.Name == "Children");
+                var foreignKey = Assert.Single(children.ForeignKeys);
+                Assert.Equal("Parents", foreignKey.PrincipalTable.Name);
+                Assert.Equal(["ScopeId", "ParentId"], foreignKey.Columns.Select(c => c.Name));
+                Assert.Equal(["ScopeId", "Id"], foreignKey.PrincipalColumns.Select(c => c.Name));
+
+                var parents = Assert.Single(model.Tables, t => t.Name == "Parents");
+                var uniqueConstraint = Assert.Single(parents.UniqueConstraints);
+                Assert.Equal(["ScopeId", "Id"], uniqueConstraint.Columns.Select(c => c.Name));
+            });
+
+        AssertSql(
+            """
+DROP INDEX "IX_Children_ParentId";
+""",
+            //
+            """
+CREATE INDEX "IX_Children_ScopeId_ParentId" ON "Children" ("ScopeId", "ParentId");
+""",
+            //
+            """
+CREATE TABLE "ef_temp_Parents" (
+    "Id" INTEGER NOT NULL CONSTRAINT "PK_Parents" PRIMARY KEY,
+    "ScopeId" INTEGER NOT NULL,
+    CONSTRAINT "AK_Parents_ScopeId_Id" UNIQUE ("ScopeId", "Id")
+);
+""",
+            //
+            """
+INSERT INTO "ef_temp_Parents" ("Id", "ScopeId")
+SELECT "Id", "ScopeId"
+FROM "Parents";
+""",
+            //
+            """
+CREATE TABLE "ef_temp_Children" (
+    "Id" INTEGER NOT NULL CONSTRAINT "PK_Children" PRIMARY KEY,
+    "ParentId" INTEGER NOT NULL,
+    "ScopeId" INTEGER NOT NULL,
+    CONSTRAINT "FK_Children_Parents_ScopeId_ParentId" FOREIGN KEY ("ScopeId", "ParentId") REFERENCES "ef_temp_Parents" ("ScopeId", "Id") ON DELETE RESTRICT
+);
+""",
+            //
+            """
+INSERT INTO "ef_temp_Children" ("Id", "ParentId", "ScopeId")
+SELECT "Id", "ParentId", "ScopeId"
+FROM "Children";
+""",
+            //
+            """
+PRAGMA foreign_keys = 0;
+""",
+            //
+            """
+DROP TABLE "Children";
+""",
+            //
+            """
+ALTER TABLE "ef_temp_Children" RENAME TO "Children";
+""",
+            //
+            """
+DROP TABLE "Parents";
+""",
+            //
+            """
+ALTER TABLE "ef_temp_Parents" RENAME TO "Parents";
+""",
+            //
+            """
+PRAGMA foreign_keys = 1;
+""",
+            //
+            """
+CREATE INDEX "IX_Children_ScopeId_ParentId" ON "Children" ("ScopeId", "ParentId");
+""");
+    }
+
+    [Fact]
+    public virtual async Task Rebuild_tables_with_foreign_keys_to_each_other()
+    {
+        await Test(
+            builder =>
+            {
+                builder.Entity(
+                    "Customers", e =>
+                    {
+                        e.Property<int>("Id");
+                        e.Property<int?>("FavoriteOrderId");
+                        e.HasOne("Orders").WithMany().HasForeignKey("FavoriteOrderId");
+                    });
+                builder.Entity(
+                    "Orders", e =>
+                    {
+                        e.Property<int>("Id");
+                        e.Property<int?>("CustomerId");
+                        e.HasOne("Customers").WithMany().HasForeignKey("CustomerId");
+                    });
+            },
+            builder =>
+            {
+                builder.Entity("Customers").Property<string>("Name");
+                builder.Entity("Orders").Property<string>("Notes");
+            },
+            builder => { },
+            model =>
+            {
+                var customers = Assert.Single(model.Tables, t => t.Name == "Customers");
+                Assert.Equal("Orders", Assert.Single(customers.ForeignKeys).PrincipalTable.Name);
+                Assert.DoesNotContain(customers.Columns, c => c.Name == "Name");
+
+                var orders = Assert.Single(model.Tables, t => t.Name == "Orders");
+                Assert.Equal("Customers", Assert.Single(orders.ForeignKeys).PrincipalTable.Name);
+                Assert.DoesNotContain(orders.Columns, c => c.Name == "Notes");
+            });
+
+        AssertSql(
+            """
+CREATE TABLE "ef_temp_Customers" (
+    "Id" INTEGER NOT NULL CONSTRAINT "PK_Customers" PRIMARY KEY AUTOINCREMENT,
+    "FavoriteOrderId" INTEGER NULL,
+    CONSTRAINT "FK_Customers_Orders_FavoriteOrderId" FOREIGN KEY ("FavoriteOrderId") REFERENCES "Orders" ("Id")
+);
+""",
+            //
+            """
+INSERT INTO "ef_temp_Customers" ("Id", "FavoriteOrderId")
+SELECT "Id", "FavoriteOrderId"
+FROM "Customers";
+""",
+            //
+            """
+CREATE TABLE "ef_temp_Orders" (
+    "Id" INTEGER NOT NULL CONSTRAINT "PK_Orders" PRIMARY KEY AUTOINCREMENT,
+    "CustomerId" INTEGER NULL,
+    CONSTRAINT "FK_Orders_Customers_CustomerId" FOREIGN KEY ("CustomerId") REFERENCES "ef_temp_Customers" ("Id")
+);
+""",
+            //
+            """
+INSERT INTO "ef_temp_Orders" ("Id", "CustomerId")
+SELECT "Id", "CustomerId"
+FROM "Orders";
+""",
+            //
+            """
+PRAGMA foreign_keys = 0;
+""",
+            //
+            """
+DROP TABLE "Orders";
+""",
+            //
+            """
+ALTER TABLE "ef_temp_Orders" RENAME TO "Orders";
+""",
+            //
+            """
+DROP TABLE "Customers";
+""",
+            //
+            """
+ALTER TABLE "ef_temp_Customers" RENAME TO "Customers";
+""",
+            //
+            """
+PRAGMA foreign_keys = 1;
+""",
+            //
+            """
+CREATE INDEX "IX_Customers_FavoriteOrderId" ON "Customers" ("FavoriteOrderId");
+""",
+            //
+            """
+CREATE INDEX "IX_Orders_CustomerId" ON "Orders" ("CustomerId");
+""");
+    }
+
+    [Fact]
     public virtual async Task Create_table_with_autoincrement_and_value_converter()
     {
         await Test(

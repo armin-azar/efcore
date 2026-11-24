@@ -268,9 +268,9 @@ public class SqliteMigrationsSqlGenerator : MigrationsSqlGenerator
 
         var skippedRebuilds = new List<(string Table, string? Schema)>();
         var indexesToRebuild = new List<ITableIndex>();
-        foreach (var (key, rebuildContext) in rebuilds)
+        var copiedTables = new HashSet<ITable>();
+        foreach (var (key, rebuildContext, table) in OrderRebuilds(rebuilds, model))
         {
-            var table = model?.GetRelationalModel().FindTable(key.Table, key.Schema);
             if (table == null)
             {
                 skippedRebuilds.Add(key);
@@ -333,7 +333,17 @@ public class SqliteMigrationsSqlGenerator : MigrationsSqlGenerator
 
             foreach (var foreignKey in table.ForeignKeyConstraints)
             {
-                createTableOperation.ForeignKeys.Add(AddForeignKeyOperation.CreateFrom(foreignKey));
+                var addForeignKeyOperation = AddForeignKeyOperation.CreateFrom(foreignKey);
+                if (foreignKey.PrincipalTable != table
+                    && copiedTables.Contains(foreignKey.PrincipalTable))
+                {
+                    // The principal table is also being rebuilt and its data has already been copied. Reference the new table so
+                    // that the data is checked against the principal key as defined in the model, which the old table may not have.
+                    // SQLite updates this reference when the new principal table is renamed.
+                    addForeignKeyOperation.PrincipalTable = "ef_temp_" + foreignKey.PrincipalTable.Name;
+                }
+
+                createTableOperation.ForeignKeys.Add(addForeignKeyOperation);
             }
 
             foreach (var uniqueConstraint in table.UniqueConstraints.Where(c => !c.GetIsPrimaryKey()))
@@ -448,6 +458,8 @@ public class SqliteMigrationsSqlGenerator : MigrationsSqlGenerator
                         .Append(Dependencies.SqlGenerationHelper.StatementTerminator)
                         .ToString()
                 });
+
+            copiedTables.Add(table);
         }
 
         foreach (var skippedRebuild in skippedRebuilds)
@@ -487,6 +499,54 @@ public class SqliteMigrationsSqlGenerator : MigrationsSqlGenerator
         }
 
         return operations;
+    }
+
+    private static List<((string Table, string? Schema) Key, RebuildContext Context, ITable? Table)> OrderRebuilds(
+        Dictionary<(string Table, string? Schema), RebuildContext> rebuilds,
+        IModel? model)
+    {
+        var orderedRebuilds = new List<((string Table, string? Schema) Key, RebuildContext Context, ITable? Table)>();
+        var tables = new Dictionary<ITable, ((string Table, string? Schema) Key, RebuildContext Context)>();
+        foreach (var (key, rebuildContext) in rebuilds)
+        {
+            var table = model?.GetRelationalModel().FindTable(key.Table, key.Schema);
+            if (table == null)
+            {
+                orderedRebuilds.Add((key, rebuildContext, null));
+            }
+            else
+            {
+                tables.Add(table, (key, rebuildContext));
+            }
+        }
+
+        // Rebuild principal tables before their dependents so that dependents can reference the new principal tables
+        var visited = new HashSet<ITable>();
+        foreach (var table in tables.Keys)
+        {
+            Visit(table);
+        }
+
+        return orderedRebuilds;
+
+        void Visit(ITable table)
+        {
+            if (!visited.Add(table))
+            {
+                return;
+            }
+
+            foreach (var foreignKey in table.ForeignKeyConstraints)
+            {
+                if (tables.ContainsKey(foreignKey.PrincipalTable))
+                {
+                    Visit(foreignKey.PrincipalTable);
+                }
+            }
+
+            var (key, rebuildContext) = tables[table];
+            orderedRebuilds.Add((key, rebuildContext, table));
+        }
     }
 
     /// <summary>
